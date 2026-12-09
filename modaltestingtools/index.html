@@ -200,6 +200,7 @@ input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; marg
 #averageIndicators { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
 .average-dot { width: 13px; height: 13px; flex-shrink: 0; border: 1.5px solid #888; border-radius: 50%; background: transparent; }
 .average-dot.clean { background: #218739; border-color: #218739; }
+.average-dot.warning { background: #e68a00; border-color: #e68a00; }
 .average-dot.clipped { background: #d32f2f; border-color: #d32f2f; }
 #triggerState { color: #0b5ed7; }
 #triggerState:empty { display: none; }
@@ -787,12 +788,12 @@ function supported() {
 let indicatorSignature = '';
 function drawAverageIndicators(count, measurements = []) {
   if (!Number.isSafeInteger(count) || count < 1) return;
-  const states = Array.from({ length: count }, (_, i) => !measurements[i] ? 'pending' : measurements[i].clipped ? 'clipped' : 'clean');
+  const states = Array.from({ length: count }, (_, i) => !measurements[i] ? 'pending' : measurements[i].continuity?.warning ? (measurements[i].clipped ? 'warning clipped-warning' : 'warning') : measurements[i].clipped ? 'clipped' : 'clean');
   const signature = states.join(',');
   if (signature === indicatorSignature) return;
   indicatorSignature = signature;
   ui.averageIndicators.replaceChildren();
-  const labels = { pending: 'Pending', clean: 'Completed — no clipping', clipped: 'Completed — clipping detected' };
+  const labels = { pending: 'Pending', clean: 'Completed — no clipping', clipped: 'Completed — clipping detected', warning: 'Continuity warning', 'warning clipped-warning': 'Continuity warning and clipping detected' };
   states.forEach((state, i) => {
     const dot = document.createElement('span');
     dot.className = `average-dot ${state}`;
@@ -804,7 +805,9 @@ function drawAverageIndicators(count, measurements = []) {
 ui.averages.addEventListener('input', () => { if (!session) drawAverageIndicators(Number(ui.averages.value)); });
 drawAverageIndicators(Number(ui.averages.value));
 function measurementState(s, message) {
-  drawAverageIndicators(s.averages || 1, s.averageGroup?.measurements || []);
+  const measurements = (s.averageGroup?.measurements || []).slice();
+  if (s.capture.continuity?.warning) measurements.push({ continuity: s.capture.continuity, clipped: s.capture.clipped });
+  drawAverageIndicators(s.averages || 1, measurements);
   const number = (s.averageGroup?.count || 0) + 1;
   ui.triggerState.textContent = `Measurement ${number}/${s.averages || 1} — ${message}`;
 }
@@ -872,7 +875,10 @@ function armWorklet(s) {
 function receiveCapture(s, data) {
   if (s.closed || s.stopRequested) return;
   if (data.sequence !== (s.messageSequence || 0) + 1) {
-    void finish(s, 'Audio message discontinuity detected. Current measurement discarded.'); return;
+    if (data.id === s.captureId && !s.finishing) {
+      s.capture.continuity = { ...s.capture.continuity, warning: true,
+        messageDiscontinuities: (s.capture.continuity?.messageDiscontinuities || 0) + 1 };
+    }
   }
   s.messageSequence = data.sequence;
   s.lastBufferAt = Date.now();
@@ -881,7 +887,11 @@ function receiveCapture(s, data) {
   if (data.type === 'error') { void finish(s, data.message); return; }
   if (s.finishing) return;
   const c = s.capture;
-  if (data.type === 'ready') {
+  if (c.continuity?.warning) measurementState(s, c.triggered ? 'Recording…' : 'Waiting for trigger…');
+  if (data.type === 'continuity-warning') {
+    c.continuity = { ...c.continuity, warning: true };
+    measurementState(s, c.triggered ? 'Recording…' : 'Waiting for trigger…');
+  } else if (data.type === 'ready') {
     c.historyCount = c.preFrames;
     beepWhenReady(s);
   } else if (data.type === 'triggered') {
@@ -894,7 +904,7 @@ function receiveCapture(s, data) {
     s.remotePreview = data.traces;
     void draw(s).catch(error => status(error.message));
   } else if (data.type === 'complete') {
-    if (!data.continuity?.checked || data.count !== c.target || data.channels?.length !== 2 ||
+    if (data.count !== c.target || data.channels?.length !== 2 ||
         data.channels.some(channel => channel.length !== c.target)) {
       void finish(s, 'Invalid audio record received. Current measurement discarded.'); return;
     }
@@ -902,7 +912,9 @@ function receiveCapture(s, data) {
     c.count = data.count;
     c.triggered = true;
     c.clipped = data.clipped;
-    c.continuity = data.continuity;
+    c.continuity = { ...data.continuity,
+      messageDiscontinuities: c.continuity?.messageDiscontinuities || 0,
+      warning: Boolean(c.continuity?.warning || data.continuity?.warning || !data.continuity?.checked) };
     void finish(s, '', true);
   }
 }

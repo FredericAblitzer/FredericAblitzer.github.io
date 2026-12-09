@@ -70,6 +70,7 @@ class ModalCaptureProcessor extends AudioWorkletProcessor {
           this.previewScanned = 0;
           this.id = data.id;
           this.expectedFrame = null;
+          this.frameDiscontinuities = 0;
           this.firstFrame = null;
           this.ready = false;
           this.active = true;
@@ -125,7 +126,8 @@ class ModalCaptureProcessor extends AudioWorkletProcessor {
       this.fail('Stereo audio input interrupted. Current measurement discarded.'); return true;
     }
     if (this.expectedFrame !== null && currentFrame !== this.expectedFrame) {
-      this.fail('Audio frame discontinuity detected. Current measurement discarded.'); return true;
+      this.frameDiscontinuities++;
+      this.send('continuity-warning', { expectedFrame: this.expectedFrame, actualFrame: currentFrame });
     }
     if (this.firstFrame === null) this.firstFrame = currentFrame;
     this.expectedFrame = currentFrame + input[0].length;
@@ -154,7 +156,7 @@ class ModalCaptureProcessor extends AudioWorkletProcessor {
     if (c.done) {
       this.active = false;
       this.send('complete', { channels: c.channels, clipped: c.clipped, count: c.count,
-        continuity: { checked: true, firstFrame: this.firstFrame, endFrame: this.expectedFrame, sampleRate } },
+        continuity: { checked: true, warning: this.frameDiscontinuities > 0, frameDiscontinuities: this.frameDiscontinuities, firstFrame: this.firstFrame, endFrame: this.expectedFrame, sampleRate } },
         c.channels.map(channel => channel.buffer));
     }
     return true;
