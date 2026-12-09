@@ -291,7 +291,7 @@ input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; marg
       <button id="btnAboutClose" class="about-close" type="button" aria-label="Close">✖</button>
     </div>
     <div class="about-content">
-      <p>Version 0.8</p>
+      <p>Version 0.9</p>
       <p><strong>Frédéric Ablitzer</strong></p>
       <p><a href="mailto:frederic.ablitzer@univ-lemans.fr">frederic.ablitzer@univ-lemans.fr</a></p>
       <p>Laboratoire d’Acoustique de l’Université du Mans (LAUM), UMR 6613, Institut d’Acoustique - Graduate School (IA-GS), CNRS, Le Mans Université, France.</p>
@@ -763,6 +763,10 @@ async function draw(s, complete = false) {
   figure.shapes = [-capture.level, capture.level].map(level => ({ type: 'line', xref: 'x domain', yref: 'y', x0: 0, x1: 1, y0: level, y1: level, line: { color: '#d39b3b', width: 1, dash: 'dot' } }));
   try {
     const traces = [0, 1].map(channel => {
+      if (s.remotePreview && (!complete || !capture.done)) return { ...s.remotePreview[channel], type: 'scatter', mode: 'lines',
+        line: { color: channelColors[channel], width: 1.3, simplify: false },
+        xaxis: channel ? 'x2' : 'x', yaxis: channel ? 'y2' : 'y',
+        hovertemplate: '%{x:.4f} s<br>%{y:.5f} FS<extra></extra>' };
       const samples = capture.triggered ? capture.channels[channel] : capture.historyTail(channel, count);
       const trace = complete ? fullTrace(samples, count, s.rate, offset) : envelope(samples, 0, count, s.rate, offset);
       return { ...trace, line: { ...trace.line, color: channelColors[channel] }, xaxis: channel ? 'x2' : 'x', yaxis: channel ? 'y2' : 'y' };
@@ -777,7 +781,8 @@ function explain(error) {
 }
 function supported() {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error('Open this page via http://localhost or HTTPS to access the audio device.');
-  if (!window.AudioContext?.prototype.createScriptProcessor) throw new Error('This browser does not support capture with ScriptProcessorNode.');
+  if (location.protocol === 'file:') throw new Error('AudioWorklet capture requires http://localhost or HTTPS. Please open this page through a web server.');
+  if (!window.AudioWorkletNode) throw new Error('This browser does not support AudioWorklet capture.');
 }
 let indicatorSignature = '';
 function drawAverageIndicators(count, measurements = []) {
@@ -858,32 +863,53 @@ function beepWhenReady(s) {
   oscillator.stop(now + .085);
 }
 
-function captureBuffer(s, event) {
-  // Keep the output silent while the node stays connected to the audio graph.
-  for (let i = 0; i < event.outputBuffer.numberOfChannels; i++) event.outputBuffer.getChannelData(i).fill(0);
-  if (s.closed) return;
-  s.lastBufferAt = Date.now();
-  if (s.finishing || s.stopRequested) return;
-  const input = event.inputBuffer;
-  if (input.numberOfChannels !== 2) {
-    void finish(s, 'The default audio input does not provide two channels.');
-    return;
+function armWorklet(s) {
+  s.captureId = (s.captureId || 0) + 1;
+  s.remotePreview = null;
+  s.node.port.postMessage({ type: 'arm', id: s.captureId, level: s.capture.level,
+    pretrigger: s.capture.preFrames / s.rate, duration: s.capture.target / s.rate });
+}
+function receiveCapture(s, data) {
+  if (s.closed || s.stopRequested) return;
+  if (data.sequence !== (s.messageSequence || 0) + 1) {
+    void finish(s, 'Audio message discontinuity detected. Current measurement discarded.'); return;
   }
+  s.messageSequence = data.sequence;
   s.lastBufferAt = Date.now();
-  const capture = s.capture;
-  beepWhenReady(s);
-  capture.append(input.getChannelData(0), input.getChannelData(1));
-  beepWhenReady(s);
-  if (capture.triggered) {
+  if (data.type === 'preview') s.previewPending = false;
+  if (data.id !== s.captureId) return;
+  if (data.type === 'error') { void finish(s, data.message); return; }
+  if (s.finishing) return;
+  const c = s.capture;
+  if (data.type === 'ready') {
+    c.historyCount = c.preFrames;
+    beepWhenReady(s);
+  } else if (data.type === 'triggered') {
+    c.triggered = true;
     measurementState(s, 'Recording…');
-    if (capture.done) void finish(s, '', true);
-  } else {
-    measurementState(s, 'Waiting for trigger…');
+  } else if (data.type === 'preview' && !data.inactive) {
+    c.triggered = data.triggered;
+    c.count = data.count;
+    c.historyCount = data.historyCount;
+    s.remotePreview = data.traces;
+    void draw(s).catch(error => status(error.message));
+  } else if (data.type === 'complete') {
+    if (!data.continuity?.checked || data.count !== c.target || data.channels?.length !== 2 ||
+        data.channels.some(channel => channel.length !== c.target)) {
+      void finish(s, 'Invalid audio record received. Current measurement discarded.'); return;
+    }
+    c.channels = data.channels;
+    c.count = data.count;
+    c.triggered = true;
+    c.clipped = data.clipped;
+    c.continuity = data.continuity;
+    void finish(s, '', true);
   }
 }
 
 function finish(s, error = '', repeat = false) {
   if (error) { s.stopRequested = true; s.stopError = error; }
+  if (!repeat || error) s.node?.port.postMessage({ type: 'stop' });
   if (s.closed) return Promise.resolve();
   if (s.finishing) return s.completion;
   s.finishing = true;
@@ -897,7 +923,8 @@ async function closeSeries(s) {
   clearInterval(s.timer);
   s.stream.getTracks().forEach(track => track.stop());
   s.source?.disconnect();
-  if (s.node) s.node.onaudioprocess = null;
+  if (s.node) { s.node.port.onmessage = null; s.node.port.close(); }
+  s.context.onstatechange = null;
   s.node?.disconnect();
   await s.context.close().catch(() => {});
   session = null;
@@ -924,6 +951,7 @@ async function finishCapture(s, repeat) {
         pretrigger: capture.preFrames / s.rate, posttrigger: (capture.count - capture.preFrames) / s.rate,
         timeOffset: 0, triggerTime: capture.preFrames / s.rate, complete: true
       };
+      acquisition.continuity = capture.continuity;
       acquisition.clipped = capture.clipped;
       acquisition.measuredAt = new Date().toISOString();
       s.averageGroup ||= new FRFAverage(s.averages || 1);
@@ -956,7 +984,7 @@ async function finishCapture(s, repeat) {
       s.finishing = false;
       measurementState(s, 'Waiting for trigger…');
       announcePoint(s);
-      beepWhenReady(s);
+      armWorklet(s);
     } else {
       try {
         // Preserve completed impacts if Stop occurs before the requested group size.
@@ -1126,6 +1154,8 @@ ui.start.addEventListener('click', async () => {
     if (!plotReady) throw new Error('Plotly is not loaded. Check your Internet connection and reload the page.');
     context = new AudioContext({ latencyHint: 'interactive' });
     await context.resume();
+    try { await context.audioWorklet.addModule('./capture-worklet-v9.js'); }
+    catch (error) { throw new Error(`Could not load capture-worklet-v9.js. Serve both files from localhost or HTTPS. ${error.message}`); }
     stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: { exact: 2 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
     const track = stream.getAudioTracks()[0];
     const settings = track.getSettings();
@@ -1140,10 +1170,17 @@ ui.start.addEventListener('click', async () => {
     await drawFrf(null);
     await drawCoherence(null);
     s.source = context.createMediaStreamSource(stream);
-    // 4096 frames give the main thread some headroom for Plotly rendering.
-    s.node = context.createScriptProcessor(4096, 2, 1);
-    s.node.channelInterpretation = 'discrete';
-    s.node.onaudioprocess = event => captureBuffer(s, event);
+    s.node = new AudioWorkletNode(context, 'modal-capture-v9', {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+      channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'discrete'
+    });
+    s.node.port.onmessage = ({ data }) => receiveCapture(s, data);
+    s.node.onprocessorerror = () => { if (!s.closed) void finish(s, 'AudioWorklet processing failed. Current measurement discarded.'); };
+    context.onstatechange = () => {
+      if (!s.closed && !s.stopRequested && context.state !== 'running') {
+        void finish(s, 'Audio context interrupted. Current measurement discarded.');
+      }
+    };
     track.addEventListener('ended', () => { if (!s.closed) void finish(s, 'The audio device was disconnected. Acquisition interrupted.'); });
     await draw(s);
     s.source.connect(s.node); s.node.connect(context.destination);
@@ -1151,11 +1188,14 @@ ui.start.addEventListener('click', async () => {
     s.timer = setInterval(() => {
       if (s.finishing || s.closed) return;
       if (Date.now() - s.lastBufferAt > 10000) void finish(s, 'Audio stream interrupted or suspended. Try again with the page active.');
-      else void draw(s);
+      else if (!s.previewPending) {
+        s.previewPending = true;
+        s.node.port.postMessage({ type: 'preview' });
+      }
     }, 100);
     ui.stop.disabled = false;
     measurementState(s, 'Waiting for trigger…');
-    beepWhenReady(s);
+    armWorklet(s);
   } catch (error) {
     if (session) await finish(session, explain(error));
     else { stream?.getTracks().forEach(track => track.stop()); await context?.close().catch(() => {}); lock(false); status(explain(error)); }
